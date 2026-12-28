@@ -8,7 +8,7 @@ RecipeSearch is a Java 17 library for finding recipes in Minecraft inventories. 
 
 ```groovy
 repositories {
-    maven { url = 'https:
+    maven { url = 'https://gtodyssey.com/maven/releases' }
 }
 
 dependencies {
@@ -36,7 +36,6 @@ public class MyRecipeDB extends AbstractRecipeDB<MyRecipe> {
 Build the database once per recipe reload. Use the same inventory for lookup and quantity checks. Recipes without indexed ingredients are checked separately, so include their actual matching logic in your predicate.
 
 ```java
-
 List<MyRecipe> recipes = ...;
 MyRecipeDB db = MyRecipeDB.build(new MyRecipeDB(), recipes);
 
@@ -58,7 +57,6 @@ If each indexed recipe uses just one distinct ID, the database uses a flat index
 For queries by one item, expand each item into its distinct group IDs once after building. Rebuild this index when recipes or tags reload.
 
 ```java
-
 var groups = new Reference2ObjectOpenHashMap<Item, int[]>();
 groups.put(item, new int[] { 11, 22 });
 ReferenceIndex<Item, MyRecipe> index = db.indexByReference(groups);
