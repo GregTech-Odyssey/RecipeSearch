@@ -1,129 +1,123 @@
 # RecipeSearch
 
-为 Minecraft 模组（Forge）场景设计的高性能配方搜索库：给定玩家背包中"物品 ID → 数量"的映射，快速找出所有配方原料都被满足的配方。
+[简体中文](README.zh-CN.md)
 
-## 特性
+RecipeSearch is a Java 17 library for finding recipes in Minecraft inventories. It indexes ingredient IDs and lets the caller check quantities and dynamic conditions.
 
-- **前缀树索引**：配方按原料 ID 建树，搜索是树上的深度优先遍历，无需扫描全部配方
-- **稀有度优先剪枝**：建库时统计每个原料在所有配方中的出现频率，把最稀有的原料排在配方键的最前面，搜索时先用稀有原料探查，尽早剪掉不可能的分支
-- **零分配迭代搜索**：搜索器用显式帧栈 + 跳位位图回溯，帧池化复用，热路径上不产生包装对象，适合每 tick 都要重算的 UI 场景
-- **双模式探查**：每个搜索帧按"输入键数 vs 分支键数"自动选择按输入迭代或按分支迭代，总是走更短的一边
-- **自动分支压缩**：建树完成后，少于 5 个键的小分支自动压成线性数组，避免小哈希表的开销
-- **兜底策略**：没有原料的空配方不进树，按数量分流到串行 / 并行列表，仅在树搜索未命中时线性扫描
-
-## 快速开始
-
-### 依赖
+## Getting started
 
 ```groovy
 repositories {
-    maven { url = 'https://gtodyssey.com/maven/releases' }
+    maven { url = 'https:
 }
 
 dependencies {
-    implementation 'com.gto.recipesearch:RecipeSearch:26.8.3'
+    implementation 'com.gto.recipesearch:RecipeSearch:26.12.1'
 }
 ```
 
-### 最小示例
-
-继承 `AbstractRecipeDB`，实现两个抽象方法，让库能读取你的配方模型：
+Extend `AbstractRecipeDB` to extract each recipe's ingredient counts and save its compiled ingredient table. ID zero is reserved.
 
 ```java
 public class MyRecipeDB extends AbstractRecipeDB<MyRecipe> {
 
     @Override
     protected IntLongMap extractIngredientMap(MyRecipe recipe) {
-        return recipe.ingredients; // 配方的"原料 ID → 数量"映射
+        return recipe.ingredients;
     }
 
     @Override
     protected void setIngredientTable(MyRecipe recipe, IngredientTable table) {
-        recipe.ingredientTable = table; // 库把排序后的原料表注入配方，供数量校验使用
+        recipe.ingredientTable = table;
     }
 }
 ```
 
-建库并搜索：
+Build the database once per recipe reload. Use the same inventory for lookup and quantity checks. Recipes without indexed ingredients are checked separately, so include their actual matching logic in your predicate.
 
 ```java
-// 建库：传入全部配方
+
 List<MyRecipe> recipes = ...;
 MyRecipeDB db = MyRecipeDB.build(new MyRecipeDB(), recipes);
 
-// 背包：当前拥有的物品
 IntLongMap inventory = new IntLongMap();
 inventory.add(11, 10);
 inventory.add(22, 10);
 
-// 匹配谓词：背包满足配方所需数量
 Predicate<MyRecipe> predicate = r -> r.ingredientTable == null || r.ingredientTable.match(inventory);
 
-// 遍历所有可合成配方
 db.search(inventory, inventory.toIntArray(), predicate).forEach(System.out::println);
 
-// 或只要第一个
 MyRecipe any = db.findAnyMatch(inventory, inventory.toIntArray(), predicate);
 ```
 
-## 工作原理
+## Single inputs and object identity
 
-```
-            ┌──────────────┐
- inventory  │  IntLongMap   │  背包物品 ID → 数量
-            └──────┬───────┘
-                   ▼
-         ┌────────────────────┐
-         │   RecipeSearcher    │  迭代式 DFS，帧栈 + 跳位位图
-         └──────┬─────────────┘
-                ▼
-         ┌────────────────────┐
-         │   Branch / Node     │  前缀树：按原料 ID 分层
-         └────────────────────┘
-                ▼
-         ┌────────────────────┐
-         │   IngredientTable   │  命中候选后做数量校验
-         └────────────────────┘
+If each indexed recipe uses just one distinct ID, the database uses a flat index and `isSingleInput()` returns true. Repeated units of one ingredient still count as one ID. Empty and fallback-only databases return false. Single ingredients store the ID and amount directly even in mixed databases. For inventories with multiple keys, use the ordinary inventory API above.
+
+For queries by one item, expand each item into its distinct group IDs once after building. Rebuild this index when recipes or tags reload.
+
+```java
+
+var groups = new Reference2ObjectOpenHashMap<Item, int[]>();
+groups.put(item, new int[] { 11, 22 });
+ReferenceIndex<Item, MyRecipe> index = db.indexByReference(groups);
+
+Predicate<MyRecipe> matches = r -> r.ingredientTable == null || r.ingredientTable.matchSingle(count);
+MyRecipe first = index.findAnyMatch(item, matches);
+index.search(item, matches).forEach(System.out::println);
 ```
 
-- **建库**：统计原料频率 → 按稀有度重排每个配方的原料键 → 建 trie → 压缩小分支
-- **搜索**：从根分支开始，逐层用背包里的原料探查树；每个帧记录已探索的输入下标（跳位位图），回溯时不会重复访问
-- **校验**：树上候选只是"原料种类都出现过"，真正决定命中与否的是 `IngredientTable.match` 的数量比较
+Keys use reference equality. One group shares its existing leaf. A single recipe uses `RecipeLeaf`, while multiple recipes use a fixed array in `RecipeListLeaf`. Multiple groups merge in the supplied order and require space proportional to the number of candidates. Lookups avoid ID conversion and temporary maps. Check NBT, quantities and fallback rules in the predicate.
 
-## 作为 Minecraft 模组安装
+## Multi-input search
 
-[Fast-Recipe-Search](https://github.com/nutant233/Fast-Recipe-Search)（包含当前库代码）。
+The database sorts ingredients by increasing frequency and builds a trie. Small branches with fewer than five keys use linear arrays. Shared candidate arrays grow as needed and are trimmed after insertion.
 
-## 构建与测试
+The iterative search probes the shorter of the input and branch key sets. Reusable frames track consumed slots with a bit mask or a shared bitmap for wide inventories. A candidate still needs to pass the predicate. If no indexed candidate matches, first-match lookup tries fallback recipes. Full traversal appends matching fallback recipes. Fallback lists support serial and parallel searches.
+
+## Minecraft integration
+
+[Fast Recipe Search](https://github.com/nutant233/Fast-Recipe-Search) bundles the library.
+
+## Build and benchmarks
 
 ```bash
-./gradlew build        # 编译 + 单元测试 + 生成库 jar / sources jar
-./gradlew test         # 仅运行单元测试
-./gradlew jmh          # 运行 JMH 性能基准（权威测量）
+./gradlew build
+./gradlew test
+./gradlew jmh
 ```
 
-性能用 **JMH**（JVM 微基准测试框架）测量：独立 fork 的 JVM 中运行，自动处理 JIT 预热、死代码消除与统计误差。基准用 10 万随机配方建库（建库不计入测量），测量单次搜索的平均耗时与置信区间。完整参数在 `BenchmarkRunner` 中可调，或用 `--args` 覆盖：
+The multi-input JMH benchmark builds 100,000 random recipes outside the query measurement. Configure warmup, measurement and forks in `BenchmarkRunner` or pass arguments directly.
 
 ```bash
-./gradlew jmh --args="-i 3 -wi 1 -f 1"   # 快速试跑（3 轮测量 / 1 轮预热 / 1 次 fork）
+./gradlew jmh --args="-i 3 -wi 1 -f 1"
 ```
 
-结果会输出到控制台并保存为 `build/reports/jmh/benchmark-result.txt`。
+Run the single-input benchmark with `./gradlew jmh --args="SingleInputBenchmark -wi 3 -i 5 -w 300ms -r 300ms -f 1 -bm avgt -tu ns -prof gc"`.
 
-## 项目结构
+Use `./gradlew jmh --args="SharedPathBenchmark -wi 3 -i 5 -w 250ms -r 300ms -f 1 -bm avgt -tu ns -prof gc"` to compare build time and allocation for 4,096 two-input recipes with 1, 64 or 1,024 recipes per path.
+
+Default results are printed and saved to `build/reports/jmh/benchmark-result.txt`.
+
+## Project structure
 
 ```
 src/main/java/com/gto/recipesearch/
-├── AbstractRecipeDB.java   // 建库与查询入口（抽象基类）
-├── Branch.java             // trie 分支：哈希表 / 小分支线性数组
-├── Node.java               // 节点五种形状：叶子 / 叶子列表 / 纯分支 / 分支+配方
-├── RecipeSearcher.java     // 迭代式搜索器（Iterator + Iterable + Stream）
-├── SearchFrame.java        // 回溯帧：跳位位图（单字 / 多字）
-├── IngredientTable.java    // 配方的原料表：稀有度排序的键 + 所需数量
-├── IntLongMap.java         // 专用 int→long 哈希映射（累加 / 覆盖两种合并语义）
-└── IteratorUtil.java       // 迭代器工具
+├── AbstractRecipeDB.java
+├── SingleInputBranch.java
+├── ReferenceIndex.java
+├── Branch.java
+├── Node.java
+├── RecipeSearcher.java
+├── SearchFrame.java
+├── IngredientTable.java
+├── IntLongMap.java
+└── IteratorUtil.java
 
 src/test/java/com/gto/recipesearch/
-├── RecipeSearchBenchmark.java  // JMH 性能基准
-└── BenchmarkRunner.java        // JMH 启动器（可透传参数）
+├── RecipeSearchBenchmark.java
+├── SingleInputBenchmark.java
+├── SharedPathBenchmark.java
+└── BenchmarkRunner.java
 ```

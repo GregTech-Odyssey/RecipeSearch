@@ -40,6 +40,16 @@ class BranchTest {
     }
 
     @Test
+    void snapshotKeepsFastutilOrderAcrossResizes() {
+        var branch = new Branch.HashBranch<String>();
+        for (int id = 1; id <= 128; id++) {
+            branch.put(-id, new Node.RecipeLeaf<>(String.valueOf(id)));
+        }
+        assertArrayEquals(branch.keySet().toIntArray(), branch.key());
+        assertArrayEquals(branch.values().toArray(), branch.value());
+    }
+
+    @Test
     void smallBranchOptimizesToLinearScan() {
         Branch<String> branch = branchWith(1, 2, 3);
         Branch<String> optimized = branch.optimize();
@@ -54,6 +64,15 @@ class BranchTest {
     void largeBranchStaysHashTable() {
         Branch<String> branch = branchWith(1, 2, 3, 4, 5);
         assertSame(branch, branch.optimize());
+    }
+
+    @Test
+    void optimizedHashLookupStillChecksTheFullKey() {
+        var branch = branchWith(Integer.MIN_VALUE, -31, -1, 1, 7, Integer.MAX_VALUE);
+        var optimized = branch.optimize();
+        for (int id : branch.key()) assertEquals(String.valueOf(id), leafValue(optimized.get(id)));
+        // Several absent keys share the filter bits of existing keys.
+        for (int id = 8; id < 1024; id++) assertNull(optimized.get(id));
     }
 
     @Test

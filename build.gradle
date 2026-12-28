@@ -5,8 +5,10 @@ plugins {
     alias libs.plugins.gtopublishgradleplugin
 }
 
+apply from: 'spotless.gradle'
+
 group = 'com.gto.recipesearch'
-version = '26.8.4'
+version = '26.12.1'
 
 java.toolchain.languageVersion = JavaLanguageVersion.of(17)
 
@@ -15,6 +17,9 @@ repositories {
 }
 
 dependencies {
+    compileOnly 'org.projectlombok:lombok:1.18.42'
+    annotationProcessor 'org.projectlombok:lombok:1.18.42'
+
     testImplementation platform('org.junit:junit-bom:5.10.0')
     testImplementation 'org.junit.jupiter:junit-jupiter'
 

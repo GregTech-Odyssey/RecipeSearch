@@ -1,5 +1,6 @@
 package com.gto.recipesearch;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -10,7 +11,8 @@ import java.util.function.Predicate;
  * that encode whether the node also continues into a sub-branch and how many recipes it
  * holds directly, instead of using flags or boxed collections.
  *
- * <p>{@link #createLeaf} and {@link #createBranch} are the shape transitions applied
+ * <p>
+ * {@link #createLeaf} and {@link #createBranch} are the shape transitions applied
  * while inserting: a leaf recipe becomes {@link RecipeLeaf}; adding another recipe to the
  * same node merges the lists into {@link RecipeListLeaf}; discovering a child branch
  * wraps the recipe into {@link RecipeBranch}/{@link RecipeListBranch} (or plain
@@ -21,42 +23,51 @@ public interface Node<T> {
 
     @SuppressWarnings("unchecked")
     static <T> Node<T> createLeaf(List<Runnable> branchBuilder, Node<T> node, final T recipe) {
-        if (node instanceof RecipeBranch<T> rb) {
-            T[] arr = (T[]) new Object[2];
-            arr[0] = rb.recipe;
-            arr[1] = recipe;
-            return new RecipeListBranch<>(branchBuilder, rb.branch, arr);
-        } else if (node instanceof RecipeListBranch<T> rlb) {
-            T[] arr = (T[]) new Object[rlb.recipes.length + 1];
-            System.arraycopy(rlb.recipes, 0, arr, 0, rlb.recipes.length);
-            arr[rlb.recipes.length] = recipe;
-            return new RecipeListBranch<>(branchBuilder, rlb.branch, arr);
-        } else if (node instanceof RecipeLeaf<T> r) {
-            T[] arr = (T[]) new Object[2];
-            arr[0] = r.recipe;
-            arr[1] = recipe;
-            return new RecipeListLeaf<>(arr);
-        } else if (node instanceof RecipeListLeaf<T> rl) {
-            T[] arr = (T[]) new Object[rl.recipes.length + 1];
-            System.arraycopy(rl.recipes, 0, arr, 0, rl.recipes.length);
-            arr[rl.recipes.length] = recipe;
-            return new RecipeListLeaf<>(arr);
-        } else if (node instanceof BranchOnly<T> b) {
-            return new RecipeBranch<>(branchBuilder, b.branch, recipe);
-        } else {
-            return new RecipeLeaf<>(recipe);
+        if (node instanceof RecipeListLeaf<T> list) {
+            list.append(branchBuilder, recipe);
+            return list;
         }
+        if (node instanceof RecipeLeaf<T> leaf) {
+            T[] recipes = (T[]) new Object[] { leaf.recipe, recipe };
+            return node instanceof RecipeBranch<T> parent ?
+                    new RecipeListBranch<>(branchBuilder, parent.branch, recipes) :
+                    new RecipeListLeaf<>(recipes);
+        }
+        if (node instanceof BranchOnly<T> parent) {
+            return new RecipeBranch<>(branchBuilder, parent.branch, recipe);
+        }
+        return new RecipeLeaf<>(recipe);
     }
 
     static <T> Node<T> createBranch(List<Runnable> branchBuilder, Node<T> node) {
         if (node instanceof BranchOnly || node instanceof RecipeBranch || node instanceof RecipeListBranch) {
             return node;
         } else if (node instanceof RecipeLeaf<T> r) {
-            return new RecipeBranch<>(branchBuilder, Branch.create(), r.recipe);
+            return new RecipeBranch<>(branchBuilder, new Branch.HashBranch.ArrayBranch<>(), r.recipe);
         } else if (node instanceof RecipeListLeaf<T> rl) {
-            return new RecipeListBranch<>(branchBuilder, Branch.create(), rl.recipes);
+            rl.trim();
+            return new RecipeListBranch<>(branchBuilder, new Branch.HashBranch.ArrayBranch<>(), rl.recipes);
         } else {
-            return new BranchOnly<>(branchBuilder);
+            return new BranchOnly<>();
+        }
+    }
+
+    /** Promote only when the path forks. Preserve the original hash insertion order. */
+    static <T> Branch<T> childBranch(List<Runnable> tasks, BranchNode<T> parent, int id) {
+        var branch = parent.branch();
+        if (!(branch instanceof Branch.HashBranch.ArrayBranch<T> single) || single.key()[0] == id || single.value()[0] == null) return branch;
+        var hash = new Branch.HashBranch<T>();
+        hash.put(single.key()[0], single.value()[0]);
+        replaceBranch(parent, hash);
+        tasks.add(() -> replaceBranch(parent, hash.optimize()));
+        return hash;
+    }
+
+    private static <T> void replaceBranch(BranchNode<T> parent, Branch<T> branch) {
+        if (parent instanceof BranchOnly<T> node) node.branch = branch;
+        else if (parent instanceof RecipeBranch<T> node) node.branch = branch;
+        else {
+            ((RecipeListBranch<T>) parent).branch = branch;
         }
     }
 
@@ -92,10 +103,19 @@ public interface Node<T> {
         }
     }
 
+    interface Leaf<T> extends Node<T> {
+
+        T findAny(Predicate<T> predicate);
+
+        int size();
+
+        void copyTo(T[] target, int offset);
+    }
+
     /**
      * Node holding a single recipe with no child branch.
      */
-    class RecipeLeaf<T> implements Node<T> {
+    class RecipeLeaf<T> implements Leaf<T> {
 
         final T recipe;
 
@@ -104,9 +124,23 @@ public interface Node<T> {
         }
 
         @Override
+        public int size() {
+            return 1;
+        }
+
+        @Override
+        public void copyTo(T[] target, int offset) {
+            target[offset] = recipe;
+        }
+
+        @Override
+        public T findAny(Predicate<T> predicate) {
+            return predicate.test(recipe) ? recipe : null;
+        }
+
+        @Override
         public T get(RecipeSearcher<T> context, SearchFrame<T> frame) {
-            if (context.predicate.test(recipe)) return recipe;
-            return null;
+            return findAny(context.predicate);
         }
 
         @Override
@@ -121,14 +155,45 @@ public interface Node<T> {
      * branch. Recipes are drained one at a time via {@link #get}, keeping a cursor in
      * {@code context.recipeCursor}.
      */
-    class RecipeListLeaf<T> implements Node<T> {
+    class RecipeListLeaf<T> implements Leaf<T> {
 
-        final T[] recipes;
-        private final int length;
+        T[] recipes;
+        private int length;
 
         RecipeListLeaf(final T[] recipes) {
             this.recipes = recipes;
             this.length = recipes.length;
+        }
+
+        // Only trie construction appends. Flat indexes allocate the exact size up front.
+        private void append(List<Runnable> tasks, T recipe) {
+            if (length == recipes.length) {
+                if (length == 2 && !(this instanceof RecipeListBranch)) tasks.add(this::trim);
+                recipes = Arrays.copyOf(recipes, length * 2);
+            }
+            recipes[length++] = recipe;
+        }
+
+        final void trim() {
+            if (length != recipes.length) recipes = Arrays.copyOf(recipes, length);
+        }
+
+        @Override
+        public int size() {
+            return length;
+        }
+
+        @Override
+        public void copyTo(T[] target, int offset) {
+            System.arraycopy(recipes, 0, target, offset, length);
+        }
+
+        @Override
+        public T findAny(Predicate<T> predicate) {
+            for (T recipe : recipes) {
+                if (predicate.test(recipe)) return recipe;
+            }
+            return null;
         }
 
         @Override
@@ -138,7 +203,12 @@ public interface Node<T> {
             while ((index = context.recipeCursor++) < length) {
                 T recipe = recipes[index];
                 if (predicate.test(recipe)) {
-                    if (index < length - 1) context.drainingNode = this;
+                    if (index < length - 1) {
+                        context.drainingNode = this;
+                    } else {
+                        context.recipeCursor = 0;
+                        context.drainingNode = null;
+                    }
                     return recipe;
                 }
             }
@@ -155,7 +225,6 @@ public interface Node<T> {
             }
             return false;
         }
-
     }
 
     /**
@@ -165,9 +234,8 @@ public interface Node<T> {
 
         private Branch<T> branch;
 
-        private BranchOnly(List<Runnable> branchBuilder) {
-            this.branch = Branch.create();
-            branchBuilder.add(() -> this.branch = this.branch.optimize());
+        private BranchOnly() {
+            branch = new Branch.HashBranch.ArrayBranch<>();
         }
 
         @Override
@@ -186,7 +254,7 @@ public interface Node<T> {
         private RecipeBranch(List<Runnable> branchBuilder, Branch<T> branch, T recipe) {
             super(recipe);
             this.branch = branch;
-            branchBuilder.add(() -> this.branch = this.branch.optimize());
+            if (branch instanceof Branch.HashBranch) branchBuilder.add(() -> this.branch = branch.optimize());
         }
 
         @Override
@@ -219,7 +287,10 @@ public interface Node<T> {
         private RecipeListBranch(List<Runnable> branchBuilder, Branch<T> branch, T[] recipes) {
             super(recipes);
             this.branch = branch;
-            branchBuilder.add(() -> this.branch = this.branch.optimize());
+            branchBuilder.add(() -> {
+                trim();
+                this.branch = this.branch.optimize();
+            });
         }
 
         @Override
@@ -236,10 +307,7 @@ public interface Node<T> {
         @Override
         public boolean forEach(RecipeSearcher<T> context, SearchFrame<T> frame, Consumer<? super T> action) {
             BranchNode.super.forEach(context, frame, action);
-            final Predicate<T> predicate = context.predicate;
-            for (T recipe : recipes) {
-                if (predicate.test(recipe)) action.accept(recipe);
-            }
+            super.forEach(context, frame, action);
             return true;
         }
     }

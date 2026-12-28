@@ -4,40 +4,20 @@ import java.util.Arrays;
 import java.util.function.Consumer;
 
 /**
- * Traversal frame used by {@link RecipeSearcher}. Keeps, per frame, a bit-set of input
- * indices that should be skipped to avoid re-visiting already-handled positions.
- * <p>
- * The {@code skip} bit-set marks every input index that has already been explored so the
- * search does not fall back onto the same inputs while backtracking up the recipe tree
- * (each {@link Node} push consumes one more input and records it in the skip set).
- * <p>
- * The skip set is stored inline as {@code long} + {@code long[]} so the hot search loops
- * are straight-line bit ops — no wrapper object, no virtual-call indirection:
- * <ul>
- *   <li>single-word mode: {@code skipWords == null}, {@code skipWord} holds word 0
- *       (only input indices 0..63 are representable; a full word with {@code 0} means
- *       "nothing skipped for this frame").</li>
- *   <li>multi-word mode: {@code skipWords != null}, one {@code long} per 64 indices.</li>
- * </ul>
- * Because {@code SearchFrame}s are pooled and reused by {@link RecipeSearcher}, every
- * {@code push} rebuilds this frame's skip set from scratch (deriving it from
- * {@code prev}) — the storage is only ever mutated during {@code push}, so the search /
- * forEach loops below treat it as immutable and can read it race-free across frames.
+ * One trie traversal frame. Small inventories keep a skip mask per frame.
+ * Wider inventories share a bitmap within the query. Each frame undoes its
+ * own consumed input on backtracking, including when a child misses.
  */
 public final class SearchFrame<R> {
-
-    /**
-     * Shared empty array used as the starting buffer for multi-word skip frames.
-     */
-    private static final long[] EMPTY_LONGS = new long[0];
 
     boolean probeByBranch;
     int cursor;
 
     // inline skip bit-set
-    boolean multiWord;   // true = multi-word (skipWords != null), false = single-word
+    boolean multiWord;
     long skipWord;
     long[] skipWords;
+    private int consumed;
 
     private Branch<R> branch;
 
@@ -52,69 +32,34 @@ public final class SearchFrame<R> {
     void push(Branch<R> branch, int size, SearchFrame<R> prev) {
         this.probeByBranch = size > branch.size();
         this.cursor = 0;
-        if (prev.probeByBranch) {
-            // The previous level probed via branch.key()/map rather than consuming an
-            // exact input index, so there is nothing new to skip — reuse its set as-is
-            // (treated read-only for the life of this frame).
-            this.skipWord = prev.skipWord;
-            this.skipWords = prev.skipWords;
-            this.multiWord = prev.multiWord;
+        multiWord = prev.multiWord;
+        if (multiWord) {
+            skipWords = prev.skipWords;
+            consumed = prev.probeByBranch ? -1 : prev.cursor;
+            if (consumed >= 0) skipWords[consumed >>> 6] |= 1L << consumed;
         } else {
-            // The previous level consumed inputKeys[prev.cursor]; skip that exact index so
-            // the search does not re-pick it while exploring the alternative inputs below.
-            if (prev.multiWord) {
-                // prev is multi-word: give this frame its own buffer. Prefer clone() when
-                // the index already fits (no realloc/zero-fill — faster than copyOf);
-                // only copy + extend when the consumed index needs a longer array.
-                addMulti(prev);
-            } else {
-                // prev is single-word; single-word mode was chosen once at the root push
-                // via expectedDepth, so every index here is < 64 — a plain OR, no
-                // allocation, no long->long[] upgrade is ever needed.
-                this.skipWord = prev.skipWord | (1L << prev.cursor);
-                this.skipWords = null;
-                this.multiWord = false;
-            }
+            skipWord = prev.probeByBranch ? prev.skipWord : prev.skipWord | (1L << prev.cursor);
         }
         this.branch = branch;
     }
 
-    private void addMulti(SearchFrame<R> prev) {
-        int index = prev.cursor;
-        int w = index >>> 6;
-        long[] arr = prev.skipWords;
-        if (w < arr.length) {
-            arr = arr.clone();
-        } else {
-            arr = Arrays.copyOf(arr, w + 1);
-        }
-        arr[w] |= 1L << (index & 0x3F);
-        this.skipWords = arr;
-        this.skipWord = 0;
-        this.multiWord = true;
+    private void pop(RecipeSearcher<R> searcher) {
+        if (multiWord && consumed >= 0) skipWords[consumed >>> 6] &= ~(1L << consumed);
+        searcher.depth--;
     }
 
-    /**
-     * Prepare this frame for the very first (root) branch of a search.
-     *
-     * @param branch        root branch
-     * @param size          number of input indices being searched
-     * @param expectedDepth expected recursion depth (drives whether single- or
-     *                      multi-word skip storage is used)
-     */
-    void push(Branch<R> branch, int size, int expectedDepth) {
-        this.probeByBranch = size > branch.size();
-        this.cursor = 0;
-        if (expectedDepth > 64) {
-            // input indices may exceed 63 — start in multi-word mode
-            this.skipWord = 0;
-            this.skipWords = EMPTY_LONGS;
-            this.multiWord = true;
-        } else {
-            // all indices fit in a single word
-            this.skipWord = 0;
-            this.skipWords = null;
-            this.multiWord = false;
+    void push(Branch<R> branch, int size) {
+        probeByBranch = size > branch.size();
+        cursor = 0;
+        // The bitmap addresses inventory slots, independently of recipe depth.
+        multiWord = size > 64;
+        skipWord = 0;
+        if (multiWord) {
+            consumed = -1;
+            int words = ((size - 1) >>> 6) + 1;
+            // A previous findAny may have returned before the stack unwound.
+            if (skipWords == null || skipWords.length < words) skipWords = new long[words];
+            else Arrays.fill(skipWords, 0, words, 0L);
         }
         this.branch = branch;
     }
@@ -137,12 +82,12 @@ public final class SearchFrame<R> {
         if (this.multiWord) {
             // multi-word path
             final long[] arr = this.skipWords;
-            final int skipLength = arr.length;
             while (index < inputLength) {
                 int w = index >>> 6;
-                if (w >= skipLength || (arr[w] & (1L << (index & 0x3F))) == 0) {
+                if ((arr[w] & (1L << index)) == 0) {
                     Node<R> node = branch.get(ints[index]);
                     if (node != null) {
+                        this.cursor = index;
                         R result = node.get(searcher, this);
                         if (result != null || searcher.depth != depth) {
                             this.cursor = index + 1;
@@ -150,7 +95,7 @@ public final class SearchFrame<R> {
                         }
                     }
                 }
-                this.cursor = ++index;
+                index++;
             }
         } else {
             // single-word fast path: all representable indices are < 64
@@ -159,6 +104,7 @@ public final class SearchFrame<R> {
                 if ((word & (1L << index)) == 0) {
                     Node<R> node = branch.get(ints[index]);
                     if (node != null) {
+                        this.cursor = index;
                         R result = node.get(searcher, this);
                         if (result != null || searcher.depth != depth) {
                             this.cursor = index + 1;
@@ -166,10 +112,10 @@ public final class SearchFrame<R> {
                         }
                     }
                 }
-                this.cursor = ++index;
+                index++;
             }
         }
-        searcher.depth--;
+        pop(searcher);
         return null;
     }
 
@@ -189,9 +135,9 @@ public final class SearchFrame<R> {
                     return result;
                 }
             }
-            this.cursor = ++index;
+            index++;
         }
-        searcher.depth--;
+        pop(searcher);
         return null;
     }
 
@@ -208,19 +154,19 @@ public final class SearchFrame<R> {
         if (this.multiWord) {
             // multi-word path
             final long[] arr = this.skipWords;
-            final int skipLength = arr.length;
             while (index < inputLength) {
                 int w = index >>> 6;
-                if (w >= skipLength || (arr[w] & (1L << (index & 0x3F))) == 0) {
+                if ((arr[w] & (1L << index)) == 0) {
                     Node<R> node = branch.get(ints[index]);
                     if (node != null) {
+                        this.cursor = index;
                         if (node.forEach(searcher, this, action)) {
                             this.cursor = index + 1;
                             return;
                         }
                     }
                 }
-                this.cursor = ++index;
+                index++;
             }
         } else {
             // single-word fast path: all representable indices are < 64
@@ -229,16 +175,17 @@ public final class SearchFrame<R> {
                 if ((word & (1L << index)) == 0) {
                     Node<R> node = branch.get(ints[index]);
                     if (node != null) {
+                        this.cursor = index;
                         if (node.forEach(searcher, this, action)) {
                             this.cursor = index + 1;
                             return;
                         }
                     }
                 }
-                this.cursor = ++index;
+                index++;
             }
         }
-        searcher.depth--;
+        pop(searcher);
     }
 
     void forEachByBranch(RecipeSearcher<R> searcher, Consumer<? super R> action) {
@@ -255,9 +202,8 @@ public final class SearchFrame<R> {
                     return;
                 }
             }
-            this.cursor = ++index;
+            index++;
         }
-        searcher.depth--;
+        pop(searcher);
     }
-
 }

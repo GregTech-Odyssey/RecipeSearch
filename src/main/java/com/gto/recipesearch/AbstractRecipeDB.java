@@ -3,6 +3,8 @@ package com.gto.recipesearch;
 import it.unimi.dsi.fastutil.Pair;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrays;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectMap;
+import it.unimi.dsi.fastutil.objects.Reference2ReferenceMaps;
 import it.unimi.dsi.fastutil.objects.Reference2ReferenceOpenHashMap;
 
 import java.util.*;
@@ -12,28 +14,52 @@ import java.util.function.Predicate;
  * Base class for a recipe database: builds the search index from a collection of recipes
  * and exposes the query entry points.
  *
- * <p>Building happens in three phases (see {@link #build}): ingredient ids are first
- * counted across all recipes, then each recipe's ingredients are reordered so the rarest
- * ones come first (rare probes prune the search earlier), and finally the trie is
- * constructed. Recipes with no ingredients are kept out of the trie and stored in the
- * {@code unindexedSerial}/{@code unindexedParallel} fallback lists, which are scanned
- * linearly (possibly in parallel) only when the trie search misses.
+ * <p>
+ * Single-key recipes share a flat index. If any recipe needs multiple distinct
+ * keys, the database builds a rarity-ordered trie instead. Unindexed recipes
+ * are searched after indexed candidates in both modes.
  */
 @SuppressWarnings("unused")
 public abstract class AbstractRecipeDB<R> {
 
     public static <R, DB extends AbstractRecipeDB<R>> DB build(DB database, Collection<R> recipes) {
         database.clear();
-        var branchBuildTasks = new ArrayList<Runnable>(recipes.size());
         var ingredientTables = new Reference2ReferenceOpenHashMap<R, Pair<IntLongMap, IngredientTable>>(recipes.size());
         Int2IntOpenHashMap frequencyMap = new Int2IntOpenHashMap();
-        branchBuildTasks.add(() -> database.rootBranch = database.rootBranch.optimize());
         recipes.forEach(recipe -> database.collectRecipeData(frequencyMap, ingredientTables, recipe));
-        ingredientTables.forEach((recipe, pair) -> database.reorderByFrequency(frequencyMap, pair));
-        ingredientTables.forEach((recipe, pair) -> database.addToBranch(branchBuildTasks, recipe, pair.right()));
-        branchBuildTasks.forEach(Runnable::run);
+        finishBuild(database, frequencyMap, ingredientTables);
         database.finishBuild();
         return database;
+    }
+
+    private static <R> void finishBuild(AbstractRecipeDB<R> db, Int2IntOpenHashMap frequencies, Reference2ReferenceOpenHashMap<R, Pair<IntLongMap, IngredientTable>> tables) {
+        if (db.maxSearchDepth == 1) {
+            var index = new SingleInputBranch<R>(frequencies.size());
+            Reference2ReferenceMaps.fastForEach(tables, entry -> {
+                var table = (IngredientTable.Single) entry.getValue().right();
+                index.add(table.id, entry.getKey(), frequencies);
+            });
+            db.rootBranch = index;
+        } else {
+            var tasks = new ArrayList<Runnable>();
+            Reference2ReferenceMaps.fastForEach(tables, entry -> {
+                var pair = entry.getValue();
+                if (!(pair.right() instanceof IngredientTable.Single)) db.reorderByFrequency(frequencies, pair);
+                db.addToBranch(tasks, entry.getKey(), pair.right());
+            });
+            db.rootBranch = db.rootBranch.optimize();
+            tasks.forEach(Runnable::run);
+        }
+    }
+
+    public boolean isSingleInput() {
+        return rootBranch instanceof SingleInputBranch;
+    }
+
+    /** Build once after loading. Each identity key maps to distinct alternative ingredient ids. */
+    public <K> ReferenceIndex<K, R> indexByReference(Reference2ObjectMap<K, int[]> ids) {
+        if (!(rootBranch instanceof SingleInputBranch<R> index)) throw new IllegalStateException("Requires a single-input database");
+        return new ReferenceIndex<>(this, index, ids);
     }
 
     protected Branch<R> rootBranch;
@@ -51,8 +77,14 @@ public abstract class AbstractRecipeDB<R> {
     }
 
     public R findAnyMatch(IntLongMap available, int[] searchKeys, Predicate<R> predicate) {
-        R foundRecipe = new RecipeSearcher<>(maxSearchDepth, rootBranch, available, searchKeys, predicate, null).findAny();
-        if (foundRecipe != null) return foundRecipe;
+        R foundRecipe = rootBranch instanceof SingleInputBranch<R> index ?
+                index.findAny(available, searchKeys, predicate) :
+                new RecipeSearcher<>(maxSearchDepth, rootBranch, available, searchKeys, predicate, null).findAny();
+        return foundRecipe != null ? foundRecipe : findFallback(predicate);
+    }
+
+    R findFallback(Predicate<R> predicate) {
+        R foundRecipe;
         if (!unindexedParallel.isEmpty()) {
             foundRecipe = findInParallel(unindexedParallel, predicate);
             if (foundRecipe != null) return foundRecipe;
@@ -102,39 +134,60 @@ public abstract class AbstractRecipeDB<R> {
     }
 
     protected void addToBranch(List<Runnable> branchBuildTasks, R recipe, IngredientTable table) {
-        int[] keys = table.ids;
-        int searchDepth = keys.length;
-        maxSearchDepth = Math.max(maxSearchDepth, searchDepth);
-        addToBranch(branchBuildTasks, recipe, searchDepth, keys, rootBranch);
+        if (table instanceof IngredientTable.Single single) {
+            addLeaf(branchBuildTasks, recipe, single.id, rootBranch);
+        } else {
+            addToBranch(branchBuildTasks, recipe, table.ids.length, table.ids, rootBranch);
+        }
     }
 
     protected void addToBranch(List<Runnable> branchBuildTasks, R recipe, int depth, int[] keys, Branch<R> branch) {
-        Branch<R> currentBranch = branch;
-        int lastIndex = depth - 1;
-        for (int i = 0; i < depth; i++) {
-            boolean isIntermediateNode = i < lastIndex;
-            Node<R> node = ((Branch.HashBranch<R>) currentBranch).compute(keys[i], (key, existingNode) -> isIntermediateNode ? Node.createBranch(branchBuildTasks, existingNode) : Node.createLeaf(branchBuildTasks, existingNode, recipe));
-            if (isIntermediateNode) {
-                currentBranch = ((Node.BranchNode<R>) node).branch();
-            }
+        var current = branch;
+        for (int i = 0; i < depth - 1; i++) {
+            int id = keys[i];
+            var existing = current.get(id);
+            var node = Node.createBranch(branchBuildTasks, existing);
+            if (node != existing) putNode(current, id, node);
+            current = Node.childBranch(branchBuildTasks, (Node.BranchNode<R>) node, keys[i + 1]);
+        }
+        addLeaf(branchBuildTasks, recipe, keys[depth - 1], current);
+    }
+
+    private static <R> void addLeaf(List<Runnable> tasks, R recipe, int id, Branch<R> branch) {
+        var existing = branch.get(id);
+        var leaf = Node.createLeaf(tasks, existing, recipe);
+        if (leaf != existing) putNode(branch, id, leaf);
+    }
+
+    private static <R> void putNode(Branch<R> branch, int id, Node<R> node) {
+        if (branch instanceof Branch.HashBranch.ArrayBranch<R> single) {
+            single.key()[0] = id;
+            single.value()[0] = node;
+        } else {
+            ((Branch.HashBranch<R>) branch).put(id, node);
         }
     }
 
     protected void collectRecipeData(Int2IntOpenHashMap frequencyMap, Reference2ReferenceOpenHashMap<R, Pair<IntLongMap, IngredientTable>> ingredientTables, R recipe) {
         if (recipe == null) return;
         IntLongMap ingredientMap = extractIngredientMap(recipe);
-        int[] keys = ingredientMap.toIntArray();
-        if (keys.length == 0) {
+        int size = ingredientMap.size();
+        if (size == 0) {
             if (supportsParallel(recipe)) {
                 unindexedParallel.add(recipe);
             } else {
                 unindexedSerial.add(recipe);
             }
+            return;
+        }
+        maxSearchDepth = Math.max(maxSearchDepth, size);
+        IngredientTable table = size == 1 ? ingredientMap.singleIngredient() : new IngredientTable(ingredientMap.toIntArray());
+        setIngredientTable(recipe, table);
+        if (ingredientTables.put(recipe, Pair.of(ingredientMap, table)) != null) return;
+        if (table instanceof IngredientTable.Single single) {
+            frequencyMap.addTo(single.id, 1);
         } else {
-            for (int key : keys) frequencyMap.addTo(key, 1);
-            IngredientTable table = new IngredientTable(keys);
-            setIngredientTable(recipe, table);
-            ingredientTables.put(recipe, Pair.of(ingredientMap, table));
+            for (int key : table.ids) frequencyMap.addTo(key, 1);
         }
     }
 

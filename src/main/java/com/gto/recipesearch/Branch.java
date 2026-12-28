@@ -6,7 +6,8 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 /**
  * A branch of the recipe trie: maps an ingredient id to the node reachable from it.
  *
- * <p>The default {@link HashBranch} is a hash table. After the trie is fully built,
+ * <p>
+ * The default {@link HashBranch} is a hash table. After the trie is fully built,
  * {@link #optimize()} compresses small branches (fewer than 5 entries) into an
  * {@link HashBranch.ArrayBranch} that is cheaper to scan linearly.
  */
@@ -24,23 +25,34 @@ public interface Branch<R> {
 
     Node<R>[] value();
 
+    /** Finalize after all insertions. The branch and its lookup data are read-only from here on. */
     default Branch<R> optimize() {
         return this;
     }
 
-    final class HashBranch<R> extends Int2ObjectOpenHashMap<Node<R>> implements Branch<R> {
+    class HashBranch<R> extends Int2ObjectOpenHashMap<Node<R>> implements Branch<R> {
 
-        private int[] k;
-        private Node<R>[] v;
+        public HashBranch() {}
+
+        HashBranch(int expected) {
+            super(expected);
+        }
+
+        private ArrayBranch<R> snapshot;
+        // The high six hash bits rule out misses before touching the key array.
+        // All bits stay set during insertion and for large branches.
+        private long keyMask = -1;
 
         @Override
         @SuppressWarnings("unchecked")
         public Node<R> get(int k) {
+            int mixed = HashCommon.mix(k);
+            if ((keyMask & (1L << (mixed >>> 26))) == 0) return null;
             final int[] key = this.key;
             final int mask = this.mask;
             int curr;
             int pos;
-            if ((curr = key[pos = HashCommon.mix(k) & mask]) != 0) {
+            if ((curr = key[pos = mixed & mask]) != 0) {
                 do if (curr == k) {
                     Object[] value = super.value;
                     return (Node<R>) value[pos];
@@ -52,33 +64,50 @@ public interface Branch<R> {
 
         @Override
         public int[] key() {
-            if (k == null) {
-                k = keySet().toIntArray();
-                keys = null;
-            }
-            return k;
+            return snapshot().key;
         }
 
-        @SuppressWarnings("unchecked")
         @Override
         public Node<R>[] value() {
-            if (v == null) {
-                v = values().toArray(new Node[0]);
-                values = null;
-            }
-            return v;
+            return snapshot().value;
         }
 
         @SuppressWarnings("unchecked")
+        private ArrayBranch<R> snapshot() {
+            var cached = snapshot;
+            if (cached != null) return cached;
+            int[] ids = new int[size];
+            Node<R>[] nodes = new Node[size];
+            Object[] slots = super.value;
+            // Keep fastutil's iteration order while copying both arrays in one pass.
+            int offset = 0;
+            if (containsNullKey) nodes[offset++] = (Node<R>) slots[n];
+            for (int pos = n; offset < size;) {
+                int id = key[--pos];
+                if (id == 0) continue;
+                ids[offset] = id;
+                nodes[offset++] = (Node<R>) slots[pos];
+            }
+            return snapshot = new ArrayBranch<>(ids, nodes);
+        }
+
         @Override
         public Branch<R> optimize() {
-            // 空分支保持自身：根分支优化成 null 会让空配方库的搜索直接 NPE
-            if (size == 0) return this;
-            if (size < 5) return new ArrayBranch<>(keySet().toIntArray(), values().toArray(new Node[0]));
+            if (size > 0 && size < 5) return snapshot();
+            if (size < 128) {
+                long present = 0;
+                for (int id : key) if (id != 0) present |= 1L << (HashCommon.mix(id) >>> 26);
+                keyMask = present;
+            }
             return this;
         }
 
-        private record ArrayBranch<R>(int[] key, Node<R>[] value) implements Branch<R> {
+        record ArrayBranch<R>(int[] key, Node<R>[] value) implements Branch<R> {
+
+            @SuppressWarnings("unchecked")
+            ArrayBranch() {
+                this(new int[1], new Node[1]);
+            }
 
             @Override
             public Node<R> get(int i) {
@@ -98,6 +127,4 @@ public interface Branch<R> {
             }
         }
     }
-
-
 }

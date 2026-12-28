@@ -9,7 +9,8 @@ import java.util.Iterator;
 /**
  * An int→long hash map specialized for recipe search.
  *
- * <p>Extends fastutil's {@link Int2LongOpenHashMap} but overrides the hot lookup methods
+ * <p>
+ * Extends fastutil's {@link Int2LongOpenHashMap} but overrides the hot lookup methods
  * ({@link #get}, {@link #containsKey}) with inlined open-addressing probes so the common
  * paths avoid virtual dispatch. Provides two merge semantics: {@code add*} accumulates
  * amounts (for combining shared ingredients) while {@code set*} overwrites (to avoid
@@ -55,8 +56,7 @@ public sealed class IntLongMap extends Int2LongOpenHashMap implements Iterable<I
                 if (curr == k) {
                     return value[pos];
                 }
-            }
-            while ((curr = key[pos = (pos + 1) & mask]) != 0);
+            } while ((curr = key[pos = (pos + 1) & mask]) != 0);
         }
         return 0;
     }
@@ -72,8 +72,7 @@ public sealed class IntLongMap extends Int2LongOpenHashMap implements Iterable<I
                 if (curr == k) {
                     return true;
                 }
-            }
-            while ((curr = key[pos = (pos + 1) & mask]) != 0);
+            } while ((curr = key[pos = (pos + 1) & mask]) != 0);
         }
         return false;
     }
@@ -119,8 +118,7 @@ public sealed class IntLongMap extends Int2LongOpenHashMap implements Iterable<I
                     value[pos] = v;
                     return;
                 }
-            }
-            while ((curr = key[pos = (pos + 1) & mask]) != 0);
+            } while ((curr = key[pos = (pos + 1) & mask]) != 0);
         }
         key[pos] = k;
         value[pos] = v;
@@ -230,6 +228,13 @@ public sealed class IntLongMap extends Int2LongOpenHashMap implements Iterable<I
         return i;
     }
 
+    /** Called only for a one-entry map. Read the key and amount in the same probe. */
+    final IngredientTable.Single singleIngredient() {
+        int pos = n;
+        while (key[--pos] == 0) {}
+        return new IngredientTable.Single(key[pos], value[pos]);
+    }
+
     public int[] toIntArray() {
         final int size = this.size;
         final int[] key = this.key;
@@ -260,20 +265,16 @@ public sealed class IntLongMap extends Int2LongOpenHashMap implements Iterable<I
         }
 
         @Override
-        public void addAll(IntLongMap map) {
-        }
+        public void addAll(IntLongMap map) {}
 
         @Override
-        public void setAll(IntLongMap map) {
-        }
+        public void setAll(IntLongMap map) {}
 
         @Override
-        public void set(final int k, final long v) {
-        }
+        public void set(final int k, final long v) {}
 
         @Override
-        public void add(final int k, final long incr) {
-        }
+        public void add(final int k, final long incr) {}
 
         @Override
         public int[] toIntArray() {

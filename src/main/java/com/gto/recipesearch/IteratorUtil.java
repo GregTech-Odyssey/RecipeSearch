@@ -60,6 +60,7 @@ public final class IteratorUtil {
 
     public static <T> Iterator<T> concat(Iterator<T> first, Iterator<T> second) {
         return new Iterator<>() {
+
             private Iterator<? extends T> current = first;
 
             @Override

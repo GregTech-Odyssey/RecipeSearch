@@ -72,10 +72,29 @@ class NodeTest {
     }
 
     @Test
-    void deferredOptimizationsRunWithoutError() {
+    void growingLeafCanAcquireChildrenBeforeOrAfterExpansion() {
+        for (int split : new int[]{0, 1, 2, 3, 9, 17}) {
+            var builders = new ArrayList<Runnable>();
+            Node<String> node = null;
+            var expected = new ArrayList<String>();
+            for (int i = 0; i < 17; i++) {
+                if (i == split) node = Node.createBranch(builders, node);
+                String recipe = Integer.toString(i);
+                node = Node.createLeaf(builders, node, recipe);
+                expected.add(recipe);
+            }
+            builders.forEach(Runnable::run);
+            assertEquals(split < 17, node instanceof Node.BranchNode);
+            var leaf = (Node.RecipeListLeaf<String>) node;
+            assertEquals(expected.size(), leaf.size());
+            assertArrayEquals(expected.toArray(), ((Node.RecipeListLeaf<?>) leaf).recipes);
+        }
+    }
+
+    @Test
+    void singleChildDoesNotQueueBranchOptimizations() {
         Node.createLeaf(tasks, null, "a");
         Node.createLeaf(tasks, Node.createBranch(tasks, null), "b");
-        assertFalse(tasks.isEmpty());
-        tasks.forEach(Runnable::run);
+        assertTrue(tasks.isEmpty());
     }
 }
