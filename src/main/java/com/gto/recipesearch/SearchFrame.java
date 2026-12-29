@@ -43,7 +43,12 @@ public final class SearchFrame<R> {
         this.branch = branch;
     }
 
+    void releaseBranch() {
+        branch = null;
+    }
+
     private void pop(RecipeSearcher<R> searcher) {
+        releaseBranch();
         if (multiWord && consumed >= 0) skipWords[consumed >>> 6] &= ~(1L << consumed);
         searcher.depth--;
     }

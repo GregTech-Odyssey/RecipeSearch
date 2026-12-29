@@ -36,7 +36,7 @@ public final class RecipeSearcher<R> implements Iterator<R>, Iterable<R> {
     private R next;
     private boolean hasNext;
     int maxDepth;
-    int depth;
+    int depth = -1;
     IntLongMap available;
     int[] inputKeys;
     SearchFrame<R>[] frames;
@@ -86,6 +86,9 @@ public final class RecipeSearcher<R> implements Iterator<R>, Iterable<R> {
      * Re-point this pooled searcher at a new query so the instance can be reused.
      */
     public void reset(int expectedDepth, Branch<R> branch, IntLongMap available, int[] inputKeys, Predicate<R> predicate, Iterator<R> fallback) {
+        // An early return leaves the active path on the stack. Keep the frames for reuse, not the old trie.
+        for (int i = depth; i >= 0; i--) frames[i].releaseBranch();
+        next = null;
         this.available = available;
         this.inputKeys = inputKeys;
         this.predicate = predicate;
